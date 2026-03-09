@@ -17,8 +17,8 @@
 ### 1. 安装依赖
 
 ```bash
-git clone https://github.com/yourname/pdf-translator.git
-cd pdf-translator
+git clone https://github.com/XUHIT/awesome-pdf-translator.git
+cd awesome-pdf-translator
 python3 -m venv venv
 source venv/bin/activate
 pip install -r requirements.txt

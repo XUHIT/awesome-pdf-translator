@@ -4,11 +4,39 @@ directly onto the original PDF. Images, tables, lines, and other non-text elemen
 are fully preserved.
 """
 
+from dataclasses import dataclass, field
 import re
+
 import pymupdf
 
 
 MATH_FONTS = {'CMMI', 'CMSY', 'CMBX', 'CMR', 'MSBM', 'CambriaMath', 'SymbolMT', 'CMEX', 'MSAM', 'CMMIB'}
+
+
+@dataclass
+class BlockSemantics:
+    """Stable semantic IR for a text block."""
+    role: str = "body"
+    column_scope: str = "full"
+    translate_policy: str = "translate"
+    merge_policy: str = "mergeable"
+    confidence: float = 0.5
+    skip_reason: str = ""
+    numbering_prefix: str = ""
+    region_tags: set[str] = field(default_factory=set)
+
+
+@dataclass
+class WritebackPlan:
+    """Precomputed rendering plan consumed by translate_pdf()."""
+    column_key: str
+    column_bounds: tuple[float, float]
+    target_rect: pymupdf.Rect
+    max_y: float
+    style_kind: str
+    preferred_fontsize: float
+    min_fontsize: float
+    preserve_formula_layout: bool = False
 
 
 class PageLayout:
@@ -185,6 +213,64 @@ def detect_layout(doc: pymupdf.Document) -> PageLayout:
     return layout
 
 
+_STRUCTURAL_PREFIX_RE = re.compile(
+    r'^\s*('
+    r'(?:\(?\d+(?:\.\d+)*\)?)'
+    r'|(?:[A-Z](?:\.\d+)*\.?)'
+    r'|(?:[IVXLCDM]+\.?)'
+    r'|(?:[a-z]\))'
+    r')(?=\s+)'
+)
+
+
+def _single_line_text(text: str) -> str:
+    return re.sub(r'\s+', ' ', text or '').strip()
+
+
+def _extract_structural_prefix(text: str) -> str:
+    text_single = _single_line_text(text)
+    m = _STRUCTURAL_PREFIX_RE.match(text_single)
+    return m.group(1) if m else ""
+
+
+def _is_heading_like(block: "TextBlock") -> bool:
+    """Heuristic heading detector used by IR and merge policy."""
+    text_single = _single_line_text(block.full_text)
+    if not text_single or _is_caption(text_single):
+        return False
+    if len(text_single) > 160:
+        return False
+
+    prefix = _extract_structural_prefix(text_single)
+    if prefix:
+        # Numbered / appendix headings should be preserved even when font size is close to body text.
+        if block.avg_font_size >= 8.0:
+            return True
+
+    if block.avg_font_size >= 11.5 and len(text_single) <= 120:
+        return True
+
+    # ALL CAPS / title-case short lines are often subsection headings.
+    if block.avg_font_size >= 9.5 and block.bbox.height <= 28:
+        if re.match(r'^[A-Z][A-Za-z0-9\s\-–—,:()]{3,}$', text_single) and len(text_single.split()) <= 12:
+            return True
+        if re.match(r'^[A-Z][A-Z0-9\s\-–—,:()]{3,}$', text_single) and len(text_single) <= 90:
+            return True
+
+    return False
+
+
+def _get_block_column_scope(bbox: pymupdf.Rect, layout: PageLayout | None) -> str:
+    if not layout:
+        return "full"
+    if not layout.is_two_column:
+        return "full"
+    if bbox.x0 < layout.col_gap_center - 20 and bbox.x1 > layout.col_gap_center + 20:
+        return "full"
+    cx = (bbox.x0 + bbox.x1) / 2
+    return "left" if cx < layout.col_gap_center else "right"
+
+
 class TextBlock:
     """A single PDF text block, corresponding to one translation unit."""
 
@@ -196,6 +282,8 @@ class TextBlock:
         self.full_text = self._extract_text()
         self.translated = ""
         self._math_ratio = self._calc_math_ratio()
+        self.semantics = BlockSemantics()
+        self.writeback_plan: WritebackPlan | None = None
 
     def _extract_text(self) -> str:
         parts = []
@@ -444,67 +532,67 @@ def _is_caption_continuation(block: TextBlock, page_blocks: list[TextBlock],
     return False
 
 
-def _should_skip(block: TextBlock, page_idx: int, page_rect: pymupdf.Rect,
-                 layout: PageLayout | None = None) -> bool:
-    """Determine if a text block should be skipped (not translated)."""
+def _skip_reason_for_block(block: TextBlock, page_idx: int, page_rect: pymupdf.Rect,
+                           layout: PageLayout | None = None) -> str:
+    """Return the skip reason for a text block, or '' if it is translatable."""
     text = block.full_text.strip()
     bbox = block.bbox
 
     if not text or len(text) < 2:
-        return True
+        return "empty"
 
     text_single = re.sub(r'\s+', ' ', text).strip()
 
     # Side preprint metadata such as vertical arXiv marks should not be translated.
     if re.search(r'arXiv:\s*\d{4}\.\d{4,5}(?:v\d+)?', text_single, re.IGNORECASE):
         if bbox.width < page_rect.width * 0.15 or bbox.x0 < page_rect.width * 0.08 or bbox.x1 > page_rect.width * 0.92:
-            return True
+            return "metadata"
 
     # Page number at bottom
     if bbox.y0 > page_rect.height * 0.92:
         if len(text) <= 5 and text.replace(" ", "").isdigit():
-            return True
+            return "page_number"
 
     # Known review footnote on first page
     if page_idx == 0 and bbox.y0 > page_rect.height * 0.90 and block.avg_font_size <= 8.2:
-        return True
+        return "review_footnote"
 
     # Header detection: use layout-aware header height
     header_h = layout.header_height if layout else page_rect.height * 0.075
     if bbox.y0 < header_h and block.avg_font_size < 8 and bbox.width > page_rect.width * 0.45:
-        return True
+        return "header"
     if page_idx > 0 and bbox.y0 < header_h and len(text) < 120:
         if block.avg_font_size < 8:
-            return True
+            return "header"
         if not (layout and layout.is_two_column) and len(text) < 120:
-            return True
+            return "header"
 
     # Line number blocks (only for single-column with line numbers)
     if layout and layout.has_line_numbers:
         if bbox.x0 < 42 and bbox.width < 30:
-            return True
+            return "line_number"
     elif not layout:
         if bbox.x0 < 42 and bbox.width < 30:
-            return True
+            return "line_number"
 
     # Standalone equations should be preserved, not translated as prose
     if _looks_like_standalone_equation(text):
-        return True
+        return "equation"
 
     # Pure math blocks: only skip standalone formulas (equations, not prose)
     if block.has_heavy_math and len(text) < 80 and not _looks_like_equation_sentence(text):
-        return True
+        return "equation"
 
     # Short blocks with complex math (subscripts, equation numbers)
     if block.has_some_math and len(text) < 50:
         if block.has_multi_size_math and not _looks_like_equation_sentence(text):
-            return True
+            return "equation"
         if re.search(r'\(\d{1,2}\)\s*$', text) and not _looks_like_equation_sentence(text):
-            return True
+            return "equation"
 
     # Very small font (figure labels, etc.) — but keep captions / equation prose
     if _is_small_figure_label(block):
-        return True
+        return "figure_label"
 
     # Algorithm/pseudocode text-based detection (safety net for boxes without horizontal rules)
     algo_kw_pat = re.compile(
@@ -515,20 +603,26 @@ def _should_skip(block: TextBlock, page_idx: int, page_rect: pymupdf.Rect,
     )
     algo_kw_count = len(algo_kw_pat.findall(text))
     if algo_kw_count >= 3:
-        return True
+        return "algorithm"
     if re.match(r'^Algorithm\s+\d', text_single, re.IGNORECASE) and algo_kw_count >= 1:
-        return True
+        return "algorithm"
 
     # Blocks that are just punctuation/symbols
     cleaned = re.sub(r'[\s\.\,\;\:\-\—\–\…\·\•\✓\✗\◦\|\(\)\[\]\{\}]', '', text)
     if len(cleaned) < 2:
-        return True
+        return "punctuation"
 
     # Pure number blocks
     if re.match(r'^[\d\s\.\,\-]+$', text) and len(text) < 20:
-        return True
+        return "numeric"
 
-    return False
+    return ""
+
+
+def _should_skip(block: TextBlock, page_idx: int, page_rect: pymupdf.Rect,
+                 layout: PageLayout | None = None) -> bool:
+    """Determine if a text block should be skipped (not translated)."""
+    return bool(_skip_reason_for_block(block, page_idx, page_rect, layout=layout))
 
 
 def _is_reference_heading(block: TextBlock) -> bool:
@@ -663,6 +757,112 @@ def _is_table_content(block: TextBlock) -> bool:
             return True
 
     return False
+
+
+def _classify_block_semantics(
+    block: TextBlock,
+    page_idx: int,
+    page_rect: pymupdf.Rect,
+    layout: PageLayout | None = None,
+    *,
+    table_regions: list[pymupdf.Rect] | None = None,
+    algorithm_regions: list[pymupdf.Rect] | None = None,
+    in_references: bool = False,
+    skip_references: bool = True,
+    skip_tables: bool = True,
+) -> BlockSemantics:
+    """Classify a block into a stable semantic IR before translation/writeback."""
+    text_single = _single_line_text(block.full_text)
+    semantics = BlockSemantics(
+        role="body",
+        column_scope=_get_block_column_scope(block.bbox, layout),
+        translate_policy="translate",
+        merge_policy="mergeable",
+        confidence=0.55,
+        numbering_prefix=_extract_structural_prefix(text_single),
+    )
+
+    if _is_caption(text_single):
+        semantics.role = "caption"
+        semantics.merge_policy = "non_mergeable"
+        semantics.confidence = 0.98
+        return semantics
+
+    if _is_heading_like(block):
+        semantics.role = "heading"
+        semantics.merge_policy = "non_mergeable"
+        semantics.confidence = 0.9
+
+    if skip_references and _is_reference_heading(block):
+        semantics.role = "reference_heading"
+        semantics.translate_policy = "keep_original"
+        semantics.merge_policy = "non_mergeable"
+        semantics.skip_reason = "references"
+        semantics.confidence = 0.98
+        return semantics
+
+    if _is_appendix_heading(block):
+        semantics.role = "heading"
+        semantics.merge_policy = "non_mergeable"
+        semantics.confidence = 0.95
+
+    if in_references and skip_references and semantics.role != "heading":
+        semantics.role = "reference"
+        semantics.translate_policy = "keep_original"
+        semantics.merge_policy = "non_mergeable"
+        semantics.skip_reason = "references"
+        semantics.confidence = 0.98
+        return semantics
+
+    skip_reason = _skip_reason_for_block(block, page_idx, page_rect, layout=layout)
+    if skip_reason:
+        skip_role = {
+            "equation": "equation",
+            "figure_label": "figure_label",
+            "algorithm": "algorithm",
+            "header": "header",
+            "review_footnote": "footer",
+            "page_number": "footer",
+            "line_number": "line_number",
+            "metadata": "metadata",
+        }.get(skip_reason, "metadata")
+        semantics.role = skip_role
+        semantics.translate_policy = "keep_original"
+        semantics.merge_policy = "non_mergeable"
+        semantics.skip_reason = skip_reason
+        semantics.confidence = 0.96
+        return semantics
+
+    if algorithm_regions and any(_block_in_table_region(block.bbox, r) for r in algorithm_regions):
+        semantics.role = "algorithm"
+        semantics.translate_policy = "keep_original"
+        semantics.merge_policy = "non_mergeable"
+        semantics.skip_reason = "algorithm_region"
+        semantics.confidence = 0.98
+        return semantics
+
+    in_table_region = False
+    if skip_tables and table_regions and not _is_caption(text_single) and not _is_heading_like(block):
+        in_table_region = any(_block_in_table_region(block.bbox, r) for r in table_regions)
+    if in_table_region:
+        semantics.role = "table_cell"
+        semantics.translate_policy = "keep_original"
+        semantics.merge_policy = "non_mergeable"
+        semantics.skip_reason = "table_region"
+        semantics.region_tags.add("table")
+        semantics.confidence = 0.98
+        return semantics
+
+    if skip_tables and _is_table_content(block):
+        semantics.role = "table_cell"
+        semantics.translate_policy = "keep_original"
+        semantics.merge_policy = "non_mergeable"
+        semantics.skip_reason = "table_content"
+        semantics.region_tags.add("table")
+        semantics.confidence = 0.9
+        return semantics
+
+    return semantics
 
 
 def _collect_horizontal_lines(page: pymupdf.Page,
@@ -1100,45 +1300,29 @@ def extract_text_blocks(
                         text_tb2._adjacent_formula_bbox = pymupdf.Rect(f_bd2["bbox"])
                         tb = text_tb2
 
-            if _should_skip(tb, page_idx, page_rect, layout=layout):
+            semantics = _classify_block_semantics(
+                tb,
+                page_idx,
+                page_rect,
+                layout=layout,
+                table_regions=table_regions,
+                algorithm_regions=algorithm_regions,
+                in_references=in_references,
+                skip_references=skip_references,
+                skip_tables=skip_tables,
+            )
+            tb.semantics = semantics
+
+            if skip_references and not in_references and semantics.role == "reference_heading":
+                in_references = True
                 tb.skip = True
                 continue
 
-            if skip_references and not in_references:
-                if _is_reference_heading(tb):
-                    in_references = True
-                    tb.skip = True
-                    continue
-
-            if in_references and skip_references:
-                if _is_appendix_heading(tb):
-                    in_references = False
-                else:
-                    tb.skip = True
-                    continue
-
-            # Skip blocks inside algorithm/pseudocode regions
-            if algorithm_regions:
-                in_algo = any(_block_in_table_region(tb.bbox, r) for r in algorithm_regions)
-                if in_algo:
-                    tb.skip = True
-                    continue
-
-            # Skip blocks inside table regions (but keep captions and section headings)
-            if table_regions and not _is_caption(tb.full_text):
-                text_single = tb.full_text.replace('\n', ' ').strip()
-                is_section_heading = bool(
-                    re.match(r'^(\d+(?:\.\d+)*|[A-Z](?:\.\d+)*)\s+[A-Z]', text_single)
-                    and tb.avg_font_size >= 9.5
-                    and len(text_single) < 80
-                )
-                if not is_section_heading:
-                    in_table = any(_block_in_table_region(tb.bbox, r) for r in table_regions)
-                    if in_table:
-                        tb.skip = True
-                        continue
-
-            if skip_tables and _is_table_content(tb):
+            if in_references and skip_references and semantics.role == "heading" and _is_appendix_heading(tb):
+                in_references = False
+                tb.semantics.translate_policy = "translate"
+                tb.semantics.skip_reason = ""
+            elif semantics.translate_policy != "translate":
                 tb.skip = True
                 continue
 
@@ -1162,6 +1346,8 @@ def extract_text_blocks(
                     and abs(cur.bbox.x0 - nxt.bbox.x0) < 30
                     and not _is_caption(cur.full_text)
                     and not _is_caption(nxt.full_text)
+                    and cur.semantics.merge_policy == "mergeable"
+                    and nxt.semantics.merge_policy == "mergeable"
                     and cur.avg_font_size < 13
                     and nxt.avg_font_size < 13
                     and min(cur.bbox.height, nxt.bbox.height) < 18):
@@ -1181,6 +1367,7 @@ def extract_text_blocks(
                     cur.block_dict["bbox"] = tuple(merged_bbox)
                     # Recalculate math ratio
                     cur._math_ratio = cur._calc_math_ratio()
+                    cur.semantics.column_scope = _get_block_column_scope(cur.bbox, layout)
                     # Merge formula clusters if present
                     cur_clusters = getattr(cur, '_formula_clusters', None) or []
                     nxt_clusters = getattr(nxt, '_formula_clusters', None) or []
@@ -2203,6 +2390,107 @@ def extract_figures_tables(input_path: str, output_dir: str, dpi: int = 300) -> 
     return saved
 
 
+def _preferred_fontsize_for_block(block: TextBlock, page_blocks: list[TextBlock],
+                                  layout: PageLayout | None = None) -> tuple[str, float]:
+    """Map semantic role to a stable render style before writeback."""
+    is_title = block.avg_font_size >= 13 and block.page_idx == 0
+    is_cap = block.semantics.role == "caption"
+    is_cap_cont = _is_caption_continuation(block, page_blocks, layout=layout)
+
+    if is_title:
+        return "title", block.avg_font_size * 1.1
+    if is_cap or is_cap_cont:
+        return "caption", min(TARGET_FONTSIZE, max(7.2, block.avg_font_size * 0.95))
+    if block.semantics.role == "heading":
+        return "heading", min(max(block.avg_font_size, 9.2), 12.5)
+    if layout and layout.is_two_column:
+        return "body", min(TARGET_FONTSIZE, block.avg_font_size + 0.5)
+    return "body", TARGET_FONTSIZE
+
+
+def _build_writeback_plans(
+    doc: pymupdf.Document,
+    blocks: list[TextBlock],
+    layout: PageLayout | None = None,
+) -> tuple[dict[int, list[TextBlock]], dict[int, list[pymupdf.Rect]]]:
+    """Prepare writeback plans before any redaction so render stage consumes geometry, not heuristics."""
+    PAGE_MARGIN_BOTTOM = layout.margin_bottom if layout else 750
+    pages: dict[int, list[TextBlock]] = {}
+    formula_bboxes_by_page: dict[int, list[pymupdf.Rect]] = {}
+
+    for block in blocks:
+        if not block.translated:
+            continue
+        pages.setdefault(block.page_idx, []).append(block)
+        adj = getattr(block, '_adjacent_formula_bbox', None)
+        if adj is not None:
+            formula_bboxes_by_page.setdefault(block.page_idx, []).append(adj)
+
+    for page_idx, page_blocks in sorted(pages.items()):
+        page = doc[page_idx]
+        raw_all = page.get_text("dict")["blocks"]
+        image_rects = [pymupdf.Rect(b["bbox"]) for b in raw_all if b["type"] == 1]
+        all_page_bboxes = [pymupdf.Rect(b["bbox"]) for b in raw_all if b["type"] == 0]
+
+        for i, block in enumerate(page_blocks):
+            sibling_bboxes = [o.bbox for j, o in enumerate(page_blocks) if j != i]
+            col_x0, col_x1 = _get_column_bounds(block.bbox, siblings=sibling_bboxes, layout=layout)
+            max_y = PAGE_MARGIN_BOTTOM
+
+            for j, other in enumerate(page_blocks):
+                if i == j:
+                    continue
+                o_col_x0, _ = _get_column_bounds(other.bbox, siblings=sibling_bboxes, layout=layout)
+                if abs(col_x0 - o_col_x0) < 20 and other.bbox.y0 > block.bbox.y0 + 5:
+                    max_y = min(max_y, other.bbox.y0)
+
+            for raw_bbox in all_page_bboxes:
+                is_translated = any(
+                    raw_bbox.y0 >= pb.bbox.y0 - 2 and raw_bbox.y1 <= pb.bbox.y1 + 2
+                    and raw_bbox.x0 >= pb.bbox.x0 - 5 and raw_bbox.x1 <= pb.bbox.x1 + 5
+                    for pb in page_blocks
+                )
+                if is_translated:
+                    continue
+                if raw_bbox.width < 20 or raw_bbox.height < 5:
+                    continue
+                r_col_x0, _ = _get_column_bounds(raw_bbox, layout=layout)
+                if abs(col_x0 - r_col_x0) < 50 and raw_bbox.y0 > block.bbox.y0 + 5:
+                    max_y = min(max_y, raw_bbox.y0 - 1)
+
+            for img_r in image_rects:
+                if img_r.width < 5 or img_r.height < 5:
+                    continue
+                i_col_x0, _ = _get_column_bounds(img_r, layout=layout)
+                if abs(col_x0 - i_col_x0) < 50 and img_r.y0 > block.bbox.y0 + 5:
+                    max_y = min(max_y, img_r.y0 - 2)
+
+            adj_formula = getattr(block, '_adjacent_formula_bbox', None)
+            if adj_formula is not None and adj_formula.y0 > block.bbox.y0:
+                max_y = min(max_y, adj_formula.y0 - 1)
+
+            style_kind, preferred_fontsize = _preferred_fontsize_for_block(block, page_blocks, layout=layout)
+            effective_y0 = block.bbox.y0
+            if block.semantics.role == "caption" or style_kind == "caption":
+                target_rect = pymupdf.Rect(col_x0, effective_y0, col_x1, min(block.bbox.y1 + 15, max_y))
+            else:
+                target_rect = pymupdf.Rect(col_x0, effective_y0, col_x1, max_y)
+
+            min_fontsize = max(4.8, min(6.5, max((target_rect.height - 0.3) / LINE_HEIGHT, 4.8)))
+            block.writeback_plan = WritebackPlan(
+                column_key="L",
+                column_bounds=(col_x0, col_x1),
+                target_rect=target_rect,
+                max_y=max_y,
+                style_kind=style_kind,
+                preferred_fontsize=preferred_fontsize,
+                min_fontsize=min_fontsize,
+                preserve_formula_layout=bool(getattr(block, "_formula_clusters", None)),
+            )
+
+    return pages, formula_bboxes_by_page
+
+
 def translate_pdf(
     input_path: str,
     output_path: str,
@@ -2263,82 +2551,11 @@ def translate_pdf(
     # Remove running headers / review footnotes that should not appear in the translated paper
     _redact_headers_and_footnotes(doc, layout)
 
-    PAGE_MARGIN_BOTTOM = layout.margin_bottom if layout else 750
-
     math_font_cache = _extract_pdf_fonts(doc)
-
-    pages = {}
-    # Collect all adjacent formula bboxes from split operations
-    formula_bboxes_by_page: dict[int, list[pymupdf.Rect]] = {}
-    for b in blocks:
-        if not b.translated:
-            continue
-        if b.page_idx not in pages:
-            pages[b.page_idx] = []
-        pages[b.page_idx].append(b)
-        adj = getattr(b, '_adjacent_formula_bbox', None)
-        if adj is not None:
-            formula_bboxes_by_page.setdefault(b.page_idx, []).append(adj)
+    pages, formula_bboxes_by_page = _build_writeback_plans(doc, blocks, layout=layout)
 
     for page_idx, page_blocks in sorted(pages.items()):
         page = doc[page_idx]
-
-        raw_all = page.get_text("dict")["blocks"]
-        image_rects = [pymupdf.Rect(b["bbox"]) for b in raw_all if b["type"] == 1]
-
-        # Collect ALL text block bboxes on this page (translated or not) for
-        # side-by-side detection and max_y clamping.
-        all_page_bboxes = [
-            pymupdf.Rect(b["bbox"]) for b in raw_all if b["type"] == 0
-        ]
-
-        for i, b in enumerate(page_blocks):
-            # Build siblings list: all other translated blocks on this page
-            sibling_bboxes = [o.bbox for j, o in enumerate(page_blocks) if j != i]
-            col_x0, col_x1 = _get_column_bounds(b.bbox, siblings=sibling_bboxes, layout=layout)
-            max_y = PAGE_MARGIN_BOTTOM
-
-            for j, other in enumerate(page_blocks):
-                if i == j:
-                    continue
-                o_col_x0, _ = _get_column_bounds(other.bbox, siblings=sibling_bboxes, layout=layout)
-                if abs(col_x0 - o_col_x0) < 20 and other.bbox.y0 > b.bbox.y0 + 5:
-                    max_y = min(max_y, other.bbox.y0)
-
-            # Also clamp against untranslated text blocks (e.g. preserved formulas)
-            for raw_bbox in all_page_bboxes:
-                # Skip blocks that are being translated (they'll be redacted)
-                # Use overlap check: if raw_bbox overlaps significantly with any
-                # translated block's bbox, it's part of a translated block.
-                is_translated = any(
-                    raw_bbox.y0 >= pb.bbox.y0 - 2 and raw_bbox.y1 <= pb.bbox.y1 + 2
-                    and raw_bbox.x0 >= pb.bbox.x0 - 5 and raw_bbox.x1 <= pb.bbox.x1 + 5
-                    for pb in page_blocks
-                )
-                if is_translated:
-                    continue
-                # Skip tiny blocks (line numbers etc.)
-                if raw_bbox.width < 20 or raw_bbox.height < 5:
-                    continue
-                r_col_x0, _ = _get_column_bounds(raw_bbox, layout=layout)
-                if abs(col_x0 - r_col_x0) < 50 and raw_bbox.y0 > b.bbox.y0 + 5:
-                    max_y = min(max_y, raw_bbox.y0 - 1)
-
-            for img_r in image_rects:
-                if img_r.width < 5 or img_r.height < 5:
-                    continue
-                i_col_x0, _ = _get_column_bounds(img_r, layout=layout)
-                if abs(col_x0 - i_col_x0) < 50 and img_r.y0 > b.bbox.y0 + 5:
-                    max_y = min(max_y, img_r.y0 - 2)
-
-            # Clamp against adjacent formula bbox from split operations
-            adj_formula = getattr(b, '_adjacent_formula_bbox', None)
-            if adj_formula is not None:
-                if adj_formula.y0 > b.bbox.y0:
-                    # Formula is below text → clamp max_y
-                    max_y = min(max_y, adj_formula.y0 - 1)
-
-            b._max_y = max_y
 
         
         for b in page_blocks:
