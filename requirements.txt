@@ -1,0 +1,4 @@
+pymupdf4llm>=0.0.17
+pymupdf>=1.25.0
+openai>=1.0.0
+python-dotenv>=1.0.0
